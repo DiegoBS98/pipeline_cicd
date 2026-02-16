@@ -1,0 +1,40 @@
+description: "Configuración de versiones para Magic Hat (MH)"
+submodules:
+  lanenet:
+    branch: "a4fe217703bd62cfc588085ca3163c83bfd84bde"
+  daredeevil_extraction_tool:
+    branch: "7ed27afa3d3457483027ff2d3cb6ffcbef901373"
+  localization:
+    branch: "f87b6c647624bf621e9db2b654f77d52cc9cdb13"
+  internimage:
+    branch: "ed4c760c708989c672b7bc1da3aa6e5ddf1d30fc"
+  mmdetection3d:
+    branch: "c47bb1153eb4ec02dc07715945309ca29445aa4b"
+  nms:
+    branch: "ce904caf8d0776570b22a1fdf23d73c9b02696fb"
+  tracking:
+    branch: "eb5b30cdd50e54dd37fd3e816b7650f15582f42e"
+  hd-renault-lane-mapping:
+    branch: "2dcbc6bffbc62d834994d8b3fcb2b5873f1979b2"
+  roadregionfinder:
+    branch: "2973b95ef5a55133caf5fc1ffeaabcf406944199"
+  dcnv4:
+    branch: "73b2ee208ee7d13a87db28954a6af7a04a16a0ca"
+  classification_internimage:
+    branch: "ab84fc0f5846a802c54f82c14b46064793ed24ca"
+  glass-text-spotting:
+    branch: "eacd41868e90088b5d5ac23e2cef13958b53757b"
+  relevancy_3d:
+    branch: "3e10a50862e7826e992f4569886b8a460dab455d"
+  pipeline_execution:
+    branch: "95c988781f88515b58d06bc3e6848bd5ca9a72c4"
+  video_generator_python:
+    branch: "fd6e32a74f9eb7c221704f1f8e7c09bc24ad0846"
+  voxelnext:
+    branch: "c513b4db1576e0c168f5214bde3a508129235ebc"
+  lion:
+    branch: "1a75c5714a1fe3a0f7b44227fdd629fbf768f3dc"
+  trafficsign_tracking:
+    branch: "1beaa123ef8b7b9b416292a7fbf08346d9fa7aa9"
+  fusion_3d_2d:
+    branch: "ecfbba507ebc77c6170f57cff77dcafd6c840997"

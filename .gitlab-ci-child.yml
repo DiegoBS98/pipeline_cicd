@@ -1,0 +1,721 @@
+variables:
+  GIT_STRATEGY: none
+  # Variables heredadas: SHARED_BUILD_PATH, ARCHITECTURE, SCOPE, CAMERA, etc.
+
+stages:
+  - extractor
+  - localization_filter
+  - dynamic_object_networks
+  - nms
+  - tracking
+  - traffic_signs
+  - outputs
+  - video_generator
+  - deploy
+  - cleanup
+
+default:
+  tags:          
+    - urgente
+  before_script:
+    - |
+      set -e
+      # 1. Asegurar rutas y configuración inicial
+      export SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+      cd "$SHARED_BUILD_PATH"
+      
+      # 2. Cargar Configuración
+      set -a && source configs/config.env && set +a
+      export ENVS_DIR="$(dirname $(dirname $CI_BUILDS_DIR))/envs/conda"
+      
+      # 3. Setup Conda
+      export MAMBA_ROOT_PREFIX="/home/${IPN}/miniforge3"
+      eval "$(/home/${IPN}/miniforge3/bin/conda shell.bash hook)"
+      source /home/${IPN}/miniforge3/etc/profile.d/mamba.sh
+
+      # --- LÓGICA DE RUTAS ---
+      export SEQUENCE_PATH=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      CAPSULE_NAME=$(basename "$SEQUENCE_PATH")
+      PARENT_DIR=$(dirname "$SEQUENCE_PATH")
+      SIBLING_EXTRACTED="$PARENT_DIR/extracted_${CAPSULE_NAME}"
+      NESTED_EXTRACTED="$SEQUENCE_PATH/extracted_${CAPSULE_NAME}"
+
+      if [ "$CI_JOB_STAGE" != "extractor" ]; then
+          if [ -d "$SIBLING_EXTRACTED" ]; then
+              echo "✅ Detectada carpeta extraída HERMANA."
+              export SEQUENCE_PATH="$SIBLING_EXTRACTED"
+          elif [ -d "$NESTED_EXTRACTED" ]; then
+              echo "✅ Detectada carpeta extraída ANIDADA."
+              export SEQUENCE_PATH="$NESTED_EXTRACTED"
+          else
+              echo "ℹ️ Usando ruta original."
+          fi
+      fi
+
+      # 1. Asegurar que tenemos las variables del dashboard cargadas
+      if [ -f "$SHARED_BUILD_PATH/configs/config.env" ]; then
+          set -a && source "$SHARED_BUILD_PATH/configs/config.env" && set +a
+      fi
+
+      # 2. Notificar estado RUNNING al Dashboard
+      if [ -d "$SHARED_BUILD_PATH" ]; then
+          cd "$SHARED_BUILD_PATH"
+          # ¡OJO! Aquí forzamos --status "running"
+          # Usamos || true para que si falla el dashboard no pare el pipeline real
+          python3 scripts/monitor_utils.py --capsule "$SEQUENCE_PATH" --stage "$CI_JOB_STAGE" --status "running" || true
+      fi
+
+  after_script:
+    - |
+      echo "🔍 --- INICIO DEBUG DASHBOARD ---"
+      
+      # 1. Recuperar rutas (Igual que antes)
+      export SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+      export SEQUENCE_PATH=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      
+      echo "📂 Shared Path: $SHARED_BUILD_PATH"
+      
+      # 2. Cargar Configuración y Verificar
+      if [ -f "$SHARED_BUILD_PATH/configs/config.env" ]; then
+          echo "✅ Cargando config.env..."
+          echo "📄 CONTENIDO DE CONFIG.ENV:"
+          cat "$SHARED_BUILD_PATH/configs/config.env"
+          echo "--------------------------------"
+          set -a && source "$SHARED_BUILD_PATH/configs/config.env" && set +a
+      else
+          echo "❌ ERROR: No se encuentra configs/config.env"
+      fi
+
+      # 3. Verificar variable crítica
+      echo "📊 LIVE_DASHBOARD_PATH es: '$LIVE_DASHBOARD_PATH'"
+      
+      if [ -z "$LIVE_DASHBOARD_PATH" ]; then
+          echo "❌ ERROR: La variable del dashboard está VACÍA. El script de Python no hará nada."
+      elif [ ! -f "$LIVE_DASHBOARD_PATH" ]; then
+          echo "❌ ERROR: El archivo HTML no existe en la ruta indicada."
+      else
+          echo "✅ El archivo HTML existe. Ejecutando monitor..."
+          
+          if [ -d "$SHARED_BUILD_PATH" ]; then
+              cd "$SHARED_BUILD_PATH"
+              # Ejecutamos SIN el '|| true' para ver si explota
+              python3 scripts/monitor_utils.py --capsule "$SEQUENCE_PATH" --stage "$CI_JOB_STAGE" --status "$CI_JOB_STATUS"
+          else
+             echo "❌ ERROR: No pude entrar en SHARED_BUILD_PATH"
+          fi
+      fi
+      
+      echo "🏁 --- FIN DEBUG DASHBOARD ---"
+
+# ====================================================
+# 1. EXTRACTOR
+# ====================================================
+extractor:
+  stage: extractor
+  script:
+    - |
+      set -e
+      conda activate "$ENVS_DIR/extractor"
+      cd submodules/daredeevil_extraction_tool
+      
+      # --- CORRECCIÓN RUTA DE SALIDA ---
+      # El extractor crea una carpeta 'extracted_' AL LADO de la original.
+      # Calculamos esa ruta para que el Smart Wrapper sepa dónde mirar.
+      
+      # 1. Limpiamos la ruta de entrada
+      SEQ_CLEAN=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      
+      # 2. Calculamos la ruta de salida (Sibling)
+      PARENT_DIR=$(dirname "$SEQ_CLEAN")
+      CAP_NAME=$(basename "$SEQ_CLEAN")
+      OUTPUT_DIR="$PARENT_DIR/extracted_${CAP_NAME}"
+      
+      echo "🎯 Input: $SEQ_CLEAN"
+      echo "🎯 Output esperada: $OUTPUT_DIR"
+      
+      # 3. Configuramos variables
+      if [ "$ARCHITECTURE" == "MH" ]; then 
+        TEMPLATE="mh_auto_seq"
+        CHECK_FILE="$OUTPUT_DIR/sync_lidar.csv" # <--- Apunta a la carpeta extracted_
+        MASTER_ARG="lidar"
+      else 
+        TEMPLATE="sdv_auto_seq"
+        CHECK_FILE="$OUTPUT_DIR/sync_${CAMERA}.csv" # <--- Apunta a la carpeta extracted_
+        MASTER_ARG="$CAMERA"
+      fi
+      
+      # 4. Ejecutamos
+      python3 ../../scripts/smart_wrapper.py --check "$CHECK_FILE" \
+      --cmd "python3 ../../scripts/resource_manager.py --type cpu --cmd 'python run_pipeline.py sequence=$SEQUENCE_PATH master=$MASTER_ARG pipeline=$TEMPLATE'"
+      
+# ====================================================
+# 2. LOCALIZATION
+# ====================================================
+localization_filter:
+  stage: localization_filter
+  needs: [extractor]
+  script:
+    - |
+      conda activate "$ENVS_DIR/tracking"
+      cd submodules/localization
+      
+      echo "🔍 Commit actual:" && git log -1 --format="%h"
+
+      if [ "$ARCHITECTURE" == "MH" ]; then
+          ARGS="--master-sensor lidar"
+      else
+          ARGS="--camera-sensor $CAMERA"
+      fi
+
+      # =======================================================
+      # 1. COMPILACIÓN MANUAL (SIN GPS)
+      # =======================================================
+      echo "🔧 Compilando Localization (Sin GPS)..."
+      
+      # Forward
+      cd forward_localization
+      mkdir -p build && cd build && rm -rf *
+      cmake .. && make -j 6
+      
+      # Backward
+      cd ../../backward_localization
+      mkdir -p build && cd build && rm -rf *
+      cmake .. && make -j 6
+      
+      # Volver a la raíz del submódulo
+      cd ../.. 
+
+      # EJECUCIÓN 1 (Sin GPS)
+      python3 ../../scripts/smart_wrapper.py --check "$SEQUENCE_PATH/pose.csv" \
+      --cmd "python3 execute_localization.py --sequence $SEQUENCE_PATH $ARGS --no-compile"
+
+      # =======================================================
+      # 2. COMPILACIÓN MANUAL (CON GPS)
+      # =======================================================
+      echo "🔧 Compilando Localization (Con GPS)..."
+      
+      # Forward (Recompilar con flag GPS)
+      cd forward_localization/build && rm -rf *
+      cmake .. -DCMAKE_CXX_FLAGS="-DUSE_GPS" && make -j 6
+      
+      # Backward (Recompilar con flag GPS)
+      cd ../../backward_localization/build && rm -rf *
+      cmake .. -DCMAKE_CXX_FLAGS="-DUSE_GPS" && make -j 6
+      
+      # Volver a la raíz del submódulo
+      cd ../..
+
+      # EJECUCIÓN 2 (Con GPS)
+      python3 ../../scripts/smart_wrapper.py --check "$SEQUENCE_PATH/pose_gps.csv" \
+      --cmd "python3 execute_localization.py --sequence $SEQUENCE_PATH $ARGS --use-gps --no-compile"
+# ====================================================
+# 3. PERCEPTION (Detección)
+# ====================================================
+dynamic_objects_2d:
+  stage: dynamic_object_networks
+  needs: [extractor]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "DYN"'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/internimage/detection
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         ARGS="--master-sensor lidar"
+      else
+         ARGS="--camera-sensor $CAMERA"
+      fi
+    - >
+      python3 ../../../scripts/resource_manager.py --type gpu 
+      --cmd "python execute_inference.py --sequence $SEQUENCE_PATH --config $DYNAMICS_2D_DET_CONFIG --checkpoint $DYNAMICS_2D_DET_CHECKPOINT $ARGS"
+# -----------------------------------------------------
+
+dyn_3d_mh_voxelnext:
+  stage: dynamic_object_networks
+  needs: [extractor]
+  # CAMBIO AQUÍ: Añadimos TS al scope para que arranque
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "DYN" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/voxelnext"
+    - cd submodules/voxelnext/tools
+    - |
+      CMD=""
+      # Lógica: Si NO es solo TS (es decir, es ALL o DYN), calcula DYN
+      if [[ "$SCOPE" != "TS" ]]; then 
+          CMD="python inference_mh.py --capsule_path $SEQUENCE_PATH --cfg_file $DYNAMICS_3D_DET_CONFIG_VOXELNEXT --ckpt $DYNAMICS_3D_DET_CHECKPOINT_VOXELNEXT"
+      fi
+      
+      # Lógica: Si NO es solo DYN (es decir, es ALL o TS), calcula TS
+      if [[ "$SCOPE" != "DYN" ]]; then 
+          if [[ -n "$CMD" ]]; then CMD="$CMD && "; fi
+          CMD="${CMD}python inference_mh.py --capsule_path $SEQUENCE_PATH --cfg_file $TSIGNS_3D_DET_CONFIG_VOXELNEXT --ckpt $TSIGNS_3D_DET_CHECKPOINT_VOXELNEXT"
+      fi
+      
+      echo "Running command: $CMD"
+    - python3 ../../../scripts/resource_manager.py --type gpu --cmd "$CMD"
+
+
+dyn_3d_mh_lion:
+  stage: dynamic_object_networks
+  needs: [extractor]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "DYN")'
+  script:
+    - conda activate "$ENVS_DIR/lion"
+    - cd submodules/lion/tools
+    - >
+      python3 ../../../scripts/resource_manager.py --type gpu 
+      --cmd "python inference_mh.py --capsule_path $SEQUENCE_PATH --cfg_file $DYNAMICS_3D_DET_CONFIG_LION --ckpt $DYNAMICS_3D_DET_CHECKPOINT_LION"
+
+dynamic_objects_3d_sdv:
+  stage: dynamic_object_networks
+  needs: [extractor]
+  rules:
+    - if: '$ARCHITECTURE == "SDV" && ($SCOPE == "ALL" || $SCOPE == "DYN")'
+  script:
+    - conda activate "$ENVS_DIR/openmmlab"
+    - cd submodules/mmdetection3d
+    - >
+      python3 ../../scripts/resource_manager.py --type gpu 
+      --cmd "python tools/inference_daredeevil.py $DYNAMICS_3D_DET_CONFIG $SEQUENCE_PATH --cfg-options checkpoint=$DYNAMICS_3D_DET_CHECKPOINT"
+
+# ====================================================
+# 4. NMS & TRACKING
+# ====================================================
+nms:
+  stage: nms
+  needs: 
+    - job: dyn_3d_mh_voxelnext
+      optional: true
+    - job: dyn_3d_mh_lion
+      optional: true
+    - job: dynamic_objects_3d_sdv
+      optional: true
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "DYN"'
+  script:
+    - conda activate "$ENVS_DIR/tracking"
+    - cd submodules/nms
+    - | 
+      if [ "$ARCHITECTURE" == "MH" ]; then 
+         SENSOR="lidar"
+      else 
+         SENSOR="$CAMERA" # NMS en SDV usa el nombre de la cámara
+      fi
+    - >
+      python3 ../../scripts/resource_manager.py --type cpu 
+      --cmd "python launcher.py --sequence $SEQUENCE_PATH --master-sensor $SENSOR --type dynamic_obj"
+
+tracking:
+  stage: tracking
+  needs: [localization_filter, dynamic_objects_2d, nms]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "DYN"'
+  script:
+    - conda activate "$ENVS_DIR/tracking"
+    - cd submodules/tracking
+    - | 
+      if [ "$ARCHITECTURE" == "MH" ]; then 
+         SENSOR="lidar"
+      else 
+         SENSOR="$CAMERA"
+      fi
+    - >
+      python3 ../../scripts/smart_wrapper.py --check "$SEQUENCE_PATH/tracking_output.csv"
+      --cmd "python3 ../../scripts/resource_manager.py --type cpu --cmd 'python execute_tracking.py --sequence $SEQUENCE_PATH --master-sensor $SENSOR'"
+
+# ====================================================
+# 5. TRAFFIC SIGNS (CORREGIDO)
+# ====================================================
+
+lane_mapping:
+  stage: traffic_signs
+  needs: [localization_filter]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/hd-renault-lane-mapping
+    
+    # --- CORRECCIÓN ARGUMENTOS ---
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python generate_parquets.py --capsule $SEQUENCE_PATH --credentials_path $MAP_CREDENTIALS_PATH --master_sensor lidar --gps_src gps_vbox"
+      else
+         CMD="python generate_parquets.py --capsule $SEQUENCE_PATH --credentials_path $MAP_CREDENTIALS_PATH --cam $CAMERA"
+      fi
+    - python3 ../../scripts/resource_manager.py --type cpu --cmd "$CMD"
+
+cities_extraction:
+  stage: traffic_signs
+  needs: [localization_filter]
+  retry: 2        
+  allow_failure: true
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/roadregionfinder
+    
+    # --- CORRECCIÓN ARGUMENTOS ---
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python getcityNames.py --capsule $SEQUENCE_PATH --master_sensor lidar --gps_src filtered_gps"
+      else
+         CMD="python getcityNames.py --capsule $SEQUENCE_PATH --cam $CAMERA"
+      fi
+    - python3 ../../scripts/resource_manager.py --type cpu --cmd "$CMD"
+
+ts_detection:
+  stage: traffic_signs
+  needs: [extractor]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - |
+      set -e
+      # 1. Configuración Básica
+      export SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+      cd "$SHARED_BUILD_PATH"
+      set -a && source configs/config.env && set +a
+      export ENVS_DIR="$(dirname $(dirname $CI_BUILDS_DIR))/envs/conda"
+      
+      # 2. Setup Conda Base
+      export MAMBA_ROOT_PREFIX="/home/${IPN}/miniforge3"
+      eval "$(/home/${IPN}/miniforge3/bin/conda shell.bash hook)"
+      source /home/${IPN}/miniforge3/etc/profile.d/mamba.sh
+      export LC_ALL=C
+
+      # 3. Lógica de Rutas (Hermana vs Hija)
+      export SEQUENCE_PATH=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      PARENT_DIR=$(dirname "$SEQUENCE_PATH")
+      CAP_NAME=$(basename "$SEQUENCE_PATH")
+      SIBLING="$PARENT_DIR/extracted_${CAP_NAME}"
+      # Priorizamos la carpeta extraída si existe
+      if [ -d "$SIBLING" ]; then export SEQUENCE_PATH="$SIBLING"; fi
+      
+      # 4. ACTIVAR ENTORNO ESPECÍFICO
+      conda activate "$ENVS_DIR/interimage_env"
+      cd submodules/dcnv4
+      
+      # =======================================================
+      # FIX CRÍTICO DE CUDA - FORZAR RUTAS DEL ENTORNO
+      # =======================================================
+      # $CONDA_PREFIX apunta a: /data7/envs/conda/interimage_env
+      echo "🔧 Configurando entorno CUDA manualmente para: $CONDA_PREFIX"
+      
+      export CUDA_HOME="$CONDA_PREFIX"
+      export PATH="$CONDA_PREFIX/bin:$PATH"
+      # Esta es la línea mágica. Obliga a buscar librerías en Conda PRIMERO.
+      export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CONDA_PREFIX/lib64:$LD_LIBRARY_PATH"
+      
+      # Debug rápido para ver si el sistema ve la gráfica ANTES de Python
+      echo "🔎 Diagnóstico Pre-Python:"
+      nvidia-smi -L || echo "⚠️ El driver de NVIDIA no responde al sistema operativo."
+      nvcc --version || echo "⚠️ El compilador NVCC no está en el PATH."
+      # =======================================================
+
+      # 5. Preparar Comando
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python detection_ts.py --capsule $SEQUENCE_PATH --master_sensor lidar --cfg_det $TSIGNS_2D_DET_CONFIG --ckpt_det $TSIGNS_2D_DET_CHECKPOINT"
+      else
+         CMD="python tracking_bw_process_dcn4.py --capsule $SEQUENCE_PATH --cam $CAMERA --cfg_det $TSIGNS_2D_DET_CONFIG --ckpt_det $TSIGNS_2D_DET_CHECKPOINT && python tracking_fw_process.py --capsule $SEQUENCE_PATH --cam $CAMERA"
+      fi
+      
+      # 6. Ejecutar a través del Resource Manager
+      python3 ../../scripts/resource_manager.py --type gpu --cmd "$CMD"
+
+ts_3D_estimation:
+  stage: traffic_signs
+  needs: [extractor]
+  rules:
+    - if: '$ARCHITECTURE == "SDV" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - |
+      set -e
+      # 1. Configuración
+      export SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+      cd "$SHARED_BUILD_PATH"
+      set -a && source configs/config.env && set +a
+      export ENVS_DIR="$(dirname $(dirname $CI_BUILDS_DIR))/envs/conda"
+      export MAMBA_ROOT_PREFIX="/home/${IPN}/miniforge3"
+      eval "$(/home/${IPN}/miniforge3/bin/conda shell.bash hook)"
+      source /home/${IPN}/miniforge3/etc/profile.d/mamba.sh
+      export LC_ALL=C
+
+      # 2. Rutas
+      export SEQUENCE_PATH=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      PARENT_DIR=$(dirname "$SEQUENCE_PATH")
+      CAP_NAME=$(basename "$SEQUENCE_PATH")
+      SIBLING="$PARENT_DIR/extracted_${CAP_NAME}"
+      if [ -d "$SIBLING" ]; then export SEQUENCE_PATH="$SIBLING"; fi
+
+      # 3. Activar Entorno
+      conda activate "$ENVS_DIR/openmmlab"
+      cd submodules/mmdetection3d
+      
+      # =======================================================
+      # FIX CRÍTICO DE CUDA
+      # =======================================================
+      echo "🔧 Configurando entorno CUDA manualmente para: $CONDA_PREFIX"
+      export CUDA_HOME="$CONDA_PREFIX"
+      export PATH="$CONDA_PREFIX/bin:$PATH"
+      export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CONDA_PREFIX/lib64:$LD_LIBRARY_PATH"
+      # =======================================================
+
+      # 4. Ejecutar
+      python3 ../../scripts/resource_manager.py --type gpu \
+      --cmd "python tools/inference_daredeevil.py $TSIGNS_3D_ESTIMATION_CONFIG $SEQUENCE_PATH --cfg-options checkpoint=$TSIGNS_3D_ESTIMATION_CHECKPOINT"
+# --- BLOQUE EXCLUSIVO MH ---
+nms_ts_mh:
+  stage: traffic_signs
+  needs: [dyn_3d_mh_voxelnext]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/tracking"
+    - cd submodules/nms
+    - >
+      python3 ../../scripts/resource_manager.py --type cpu 
+      --cmd "python launcher.py --sequence $SEQUENCE_PATH --master-sensor lidar --type static_obj"
+
+tracking_ts_mh:
+  stage: traffic_signs
+  needs: [nms_ts_mh]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - |
+      conda activate "$ENVS_DIR/tracking"
+      cd submodules/trafficsign_tracking
+      
+      echo "🔧 Compilando Traffic Sign Tracking (LIMPIEZA RADICAL + RELEASE)..."
+      
+      # --- 1. Forward Tracking ---
+      if [ -d "forward_tracking" ]; then
+          echo "--> 🏗️ Building Forward Tracking..."
+          cd forward_tracking
+          # BORRADO RADICAL: Borramos la carpeta entera desde fuera
+          rm -rf build
+          mkdir build && cd build
+          # Añadimos -O3 explícito para asegurar velocidad máxima
+          cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-O3" .. 
+          make -j 6
+          cd ../..
+      fi
+
+      # --- 2. Backward Tracking (Donde se te queda colgado) ---
+      if [ -d "backward_tracking" ]; then
+          echo "--> 🏗️ Building Backward Tracking..."
+          cd backward_tracking
+          # BORRADO RADICAL OBLIGATORIO
+          rm -rf build
+          mkdir build && cd build
+          # Añadimos -O3 explícito
+          cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-O3" .. 
+          make -j 6
+          cd ../..
+      fi
+      # -----------------------------------------------
+
+      python3 ../../scripts/resource_manager.py --type cpu \
+      --cmd "python execute_tracking.py --sequence $SEQUENCE_PATH --master-sensor lidar"
+
+# --- FUSIÓN Y RELEVANCE ---
+ts_relevance_3D:
+  stage: traffic_signs
+  needs: 
+    - job: lane_mapping
+    - job: ts_3D_estimation
+      optional: true
+    - job: tracking_ts_mh
+      optional: true
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/relevancy_3d
+    
+    # --- CORRECCIÓN ARGUMENTOS ---
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python ts_relevancy_map.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --gps_src gps_vbox"
+      else
+         CMD="python ts_relevancy_map.py --capsule $SEQUENCE_PATH --cam $CAMERA"
+      fi
+    - python3 ../../scripts/resource_manager.py --type cpu --cmd "$CMD"
+
+ts_fusion_mh:
+  stage: traffic_signs
+  needs: [ts_detection, ts_relevance_3D]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/relevancy_3d
+    - >
+      python3 ../../scripts/resource_manager.py --type cpu
+      --cmd "python merge_relevancy_2d.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+
+# --- CLASIFICACIÓN ---
+ts_classif_sdv:
+  stage: traffic_signs
+  needs: [ts_detection]
+  rules:
+    - if: '$ARCHITECTURE == "SDV" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/classification_internimage
+    - >
+      python3 ../../scripts/resource_manager.py --type gpu
+      --cmd "python cls_process.py --capsule $SEQUENCE_PATH --cam $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --ckpt_cls $TSIGNS_2D_CLASSIF_CHECKPOINT --cls_names $TSIGNS_2D_CLASSIF_CLASS_NAMES"
+
+ts_classif_mh:
+  stage: traffic_signs
+  needs: [ts_fusion_mh]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/classification_internimage
+    - >
+      python3 ../../scripts/resource_manager.py --type gpu
+      --cmd "python cls_process.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --ckpt_cls $TSIGNS_2D_CLASSIF_CHECKPOINT --cls_names $TSIGNS_2D_CLASSIF_CLASS_NAMES"
+
+# --- OCR ---
+ts_ocr_sdv:
+  stage: traffic_signs
+  needs: [ts_detection]
+  rules:
+    - if: '$ARCHITECTURE == "SDV" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/glass"
+    - cd submodules/glass-text-spotting
+    - >
+      python3 ../../scripts/resource_manager.py --type gpu
+      --cmd "python trafficSign_OCR.py --capsule $SEQUENCE_PATH --cam $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --model $TSIGNS_OCR_CHECKPOINT --config $TSIGNS_OCR_CONFIG"
+
+ts_ocr_mh:
+  stage: traffic_signs
+  needs: [ts_fusion_mh]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - |
+      conda activate "$ENVS_DIR/glass"
+      cd submodules/glass-text-spotting
+      
+      echo "🚀 Ejecutando OCR (Argumentos corregidos)..."
+      # CORRECCIÓN: Usamos --cfg_ocr en lugar de --config
+      python3 ../../scripts/resource_manager.py --type gpu \
+      --cmd "python trafficSign_OCR.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --model $TSIGNS_OCR_CHECKPOINT --cfg_ocr $TSIGNS_OCR_CONFIG"
+
+ts_fusion_refinement_mh:
+  stage: traffic_signs
+  needs: [ts_classif_mh, ts_ocr_mh]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/fusion_3d_2d
+    - >
+      python3 ../../scripts/resource_manager.py --type cpu
+      --cmd "python refine_ids.py --capsule $SEQUENCE_PATH --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+
+# --- FINAL ---
+ts_final_class_selection:
+  stage: traffic_signs
+  needs: 
+    - job: ts_classif_sdv
+      optional: true
+    - job: ts_ocr_sdv
+      optional: true
+    - job: ts_fusion_refinement_mh
+      optional: true
+    - job: cities_extraction
+      optional: true
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/pipeline_execution
+    
+    # --- CORRECCIÓN ARGUMENTOS ---
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python best_class_assignment.py --capsule $SEQUENCE_PATH --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      else
+         CMD="python match_cls_ocr.py --capsule $SEQUENCE_PATH --cam $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      fi
+    - python3 ../../scripts/resource_manager.py --type cpu --cmd "$CMD"
+
+ts_relevance_2D:
+  stage: traffic_signs
+  needs: [ts_relevance_3D, ts_final_class_selection]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/relevancy_3d
+    
+    # --- CORRECCIÓN ARGUMENTOS ---
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python merge_relevancy_2d.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      else
+         CMD="python merge_relevancy_2d.py --capsule $SEQUENCE_PATH --cam $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      fi
+    - python3 ../../scripts/resource_manager.py --type cpu --cmd "$CMD"
+
+# ====================================================
+# 6. OUTPUTS
+# ====================================================
+ts_outputs_generation:
+  stage: outputs
+  needs: [ts_relevance_2D]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/pipeline_execution
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python generate_outputs_mh.py --capsule $SEQUENCE_PATH --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --master_sensor lidar"
+      else
+         CMD="python generate_final_csv.py --capsule $SEQUENCE_PATH --master_sensor $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG && python generate_continuous_sl.py --capsule $SEQUENCE_PATH --master_sensor $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      fi
+    - python3 ../../scripts/resource_manager.py --type cpu --cmd "$CMD"
+
+video_generator:
+  stage: video_generator
+  needs: [extractor]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "DYN" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/video_generator"
+    - cd submodules/video_generator_python
+    - >
+      python3 ../../scripts/resource_manager.py --type cpu
+      --cmd "python execute_video.py --sequence $SEQUENCE_PATH --config $VIDEO_GENERATOR_CONFIG"
+
+deploy:
+  stage: deploy
+  script:
+    - echo "Pipeline finalizado para $SEQUENCE_PATH"
+
+cleanup:
+  stage: cleanup
+  needs: [ts_outputs_generation]
+  rules:
+    - if: '$SAVE_SPACE == "true"'
+  script:
+    - echo "Limpiando espacio para $SEQUENCE_PATH"
+    - CAM_PATH="$SEQUENCE_PATH/$CAMERA"
+    - if [ -d "$CAM_PATH" ]; then rm -rf "$CAM_PATH"; echo "Deleted $CAM_PATH"; fi
+    - REL_PATH="$SEQUENCE_PATH/detections/relevancy_3D_TS/$CAMERA"
+    - if [ -d "$REL_PATH" ]; then rm -rf "$REL_PATH"; echo "Deleted $REL_PATH"; fi
+    - DCN_PATH="$SEQUENCE_PATH/detections_2D/DCNv4/bw_tracking/$CAMERA"
+    - if [ -d "$DCN_PATH" ]; then rm -rf "$DCN_PATH"; echo "Deleted $DCN_PATH"; fi
+    - MOT_PATH="$SEQUENCE_PATH/motion_data"
+    - if [ -d "$MOT_PATH" ]; then rm -rf "$MOT_PATH"; echo "Deleted $MOT_PATH"; fi
